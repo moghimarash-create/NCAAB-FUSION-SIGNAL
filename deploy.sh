@@ -51,9 +51,9 @@ MAX_ATTEMPTS=90
 ATTEMPT=0
 while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
   ATTEMPT=$((ATTEMPT + 1))
-  DEP_JSON="$(railway deployment list --service "$SERVICE_NAME" --environment "$ENVIRONMENT_NAME" --project "$PROJECT_ID" --limit 1 --json)"
+  DEP_JSON="$(railway deployment list --service "$SERVICE_NAME" --environment "$ENVIRONMENT_NAME" --project "$PROJECT_ID" --limit 1 --json 2>/dev/null || echo '[]')"
   CUR_ID="$(printf '%s' "$DEP_JSON" | jq -r '.[0].id // empty')"
-  STATUS="$(printf '%s' "$DEP_JSON" | jq -r '.[0].status // "UNKNOWN"')"
+  STATUS="$(printf '%s' "$DEP_JSON" | jq -r '.[0].status // "RETRYING"')"
   printf '[%s] (%d/%d) Deployment %s -> %s\n' "$(date -u +%H:%M:%S)" "$ATTEMPT" "$MAX_ATTEMPTS" "${CUR_ID:-unknown}" "$STATUS"
 
   case "$STATUS" in
@@ -76,7 +76,7 @@ while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
 done
 
 echo "=== [4/4] Verifying live HTTP 200 OK endpoints ==="
-for ENDPOINT in "/api/health" "/api/signals/today"; do
+for ENDPOINT in "/" "/api/health" "/api/signals/today"; do
   URL="${PUBLIC_URL}${ENDPOINT}"
   OK=0
   for TRY in 1 2 3 4 5 6; do

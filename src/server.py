@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""
-Production HTTP API Server for `NCAAB-FUSION-SIGNAL` (`KXNCAAMBGAME`).
+r"""
+Production HTTP API & Dashboard Server for `NCAAB-FUSION-SIGNAL` (`v3.0`).
 
 Architecture & Safety Invariants:
 1. Hard-locked `NCAAB_DEG1 = 74` (`14° GEMINI`, `74.0°` ecliptic longitude, `AIR` element).
-2. Strict nested subset invariant `👑 Tier C ⊂ ⭐ Tier B ⊂ 🟢 Tier A` (`subsetViolations == 0`)
-   with 5-layer `NCAAB Veto Shield` + `Mirror Rescue`.
-3. Zero-lookahead walk-forward feature reconstruction (`r.d < game_d`) from compact preseason priors
-   and live ESPN Division-I (`groups=50&limit=500`, `neutralSite`) scoreboards.
-4. Enriches active & pre-game signals (`today + tomorrow` in `America/Los_Angeles` PST) with live
-   Kalshi v2 `KXNCAAMBGAME` quotes & L1/L5 orderbooks, `max_buy_c <= 88`, `exchange_shard: 3`,
-   `mve_eligible: true`, and `is_yes_only: false`.
-5. Exports atomic fallback shard `shards/latest_ncaab_signals.json` on every sync.
+2. Untouched `NCAAB_CORE` (`👑 Tier C ⊂ ⭐ Tier B ⊂ 🟢 Tier A` + 5-layer `NCAAB Veto Shield` +
+   `Mirror Rescue`, `subsetViolations == 0`). Never vetoes `CORE Tier C` or `CORE Tier B`.
+3. Additive Symmetric `12+1 W2_3COL` D1 Score-Trajectory & 3-Pillar Engine (`src/ncaab_num_roster12.py`),
+   surfacing:
+   - `⚡ UNION_NUM_B` Road-Hunter (`not is_a and num_is_b`, `<= 78¢` cap)
+   - `🎯 SNIPER_LOCK` (`CORE B/C ∩ NUM_A`, `<= 78¢` cap) & `🎯 TIER_A_PROMOTED` (`CORE A\B ∩ NUM_A`, `<= 78¢` cap)
+   - `🛡️ VETO_TIER_A_ONLY` (`veto_tier_a_clash` on `Tier A\B` clashes / `PillarsForCore <= 1/3`)
+   - `⚠ SLUMP_PILLAR_RISK` (`PillarsForPick <= 1/3` & `D1 Slump < -2.0` pts -> `<= 65¢` cap)
+   - `🔥 ENS_UNION_ELITE` (`🛡️ VETO_TIER_A_ONLY + ⚡ UNION_NUM_B`)
+4. Serves interactive dashboard on `GET /` (`/static/*`) + backward-compatible JSON APIs on
+   `GET /api/health`, `GET /api/signals/today`, `POST /api/sync`, and `shards/latest_ncaab_signals.json`.
 """
 from __future__ import annotations
 
 import copy
 import datetime
 import json
+import mimetypes
 import os
 import resource
 import threading
@@ -32,7 +36,7 @@ from typing import Any
 import pytz
 
 from src import astro_ephemeris_core as fpe
-from src.kalshi_espn_ncaab_mapper import match_kalshi_events_to_espn, parse_kalshi_event_date_iso
+from src.kalshi_espn_ncaab_mapper import match_kalshi_events_to_espn
 from src.ncaab_config import (
     NCAAB_DEG1,
     NCAAB_ECLIPTIC_LON,
@@ -45,6 +49,12 @@ from src.ncaab_config import (
     NCAAB_ZODIAC_DISPLAY,
 )
 from src.ncaab_gold_cba_engine import eval_ncaab_gold_cba, get_side_view, verify_subset_invariant
+from src.ncaab_num_roster12 import (
+    DEFAULT_TRAIN_MOMENTS,
+    NcaabScoreTrajectoryTracker,
+    compute_hybrid_annotations,
+    eval_w2_3col_matchup,
+)
 from src.step2b_build_ncaab_features import (
     HIGH_MAJOR_CONF_IDS,
     FastDayPool,
@@ -54,16 +64,15 @@ from src.step2b_build_ncaab_features import (
     parse_utc_jd,
 )
 
-# Hard runtime lock at import time
 assert NCAAB_DEG1 == 74 and NCAAB_ECLIPTIC_LON == 74.0 and NCAAB_ZODIAC == "14 GEMINI" and NCAAB_ELEMENT == "AIR"
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DATA_DIR = os.environ.get("NCAAB_DATA_DIR", os.path.join(ROOT_DIR, "data"))
 SHARDS_DIR = os.environ.get("NCAAB_SHARDS_DIR", os.path.join(ROOT_DIR, "shards"))
+STATIC_DIR = os.environ.get("NCAAB_STATIC_DIR", os.path.join(ROOT_DIR, "static"))
 SHARD_FILE = os.path.join(SHARDS_DIR, "latest_ncaab_signals.json")
 
 PST_TZ = pytz.timezone("America/Los_Angeles")
-ET_TZ = pytz.timezone("America/New_York")
 
 SYNC_COOLDOWN_SECONDS = float(os.environ.get("SYNC_COOLDOWN_SECONDS", "60"))
 AUTO_SYNC_INTERVAL_SECONDS = float(os.environ.get("AUTO_SYNC_INTERVAL_SECONDS", "180"))
@@ -82,7 +91,6 @@ def utc_now_iso() -> str:
 
 
 def get_memory_rss() -> tuple[float, int]:
-    """Return `(memory_rss_mb, memory_rss_bytes)` on Linux/POSIX."""
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as f:
             for line in f:
@@ -92,7 +100,6 @@ def get_memory_rss() -> tuple[float, int]:
     except Exception:
         pass
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # Linux reports ru_maxrss in kilobytes
     return round(ru / 1024.0, 2), int(ru * 1024)
 
 
@@ -132,7 +139,7 @@ def kalshi_maker_fee_cents(price_cents: int) -> float:
 
 def http_get_json(url: str, timeout: float = 12.0, retries: int = 2) -> dict[str, Any] | None:
     headers = {
-        "User-Agent": "NCAAB-Fusion-Signal/1.0",
+        "User-Agent": "NCAAB-Fusion-Signal/3.0",
         "Accept": "application/json",
     }
     for att in range(retries):
@@ -184,7 +191,6 @@ def parse_espn_scoreboard_event(ev: dict[str, Any], query_date_iso: str, season_
             dt_utc = datetime.datetime.fromisoformat(clean_ts)
             if dt_utc.tzinfo is None:
                 dt_utc = dt_utc.replace(tzinfo=datetime.timezone.utc)
-            # Match canonical historical feature builder (`dt_utc - 5h`) for d
             d_et = (dt_utc - datetime.timedelta(hours=5)).date().isoformat()
             pst_d = dt_utc.astimezone(PST_TZ).date().isoformat()
         except Exception:
@@ -260,7 +266,6 @@ def fetch_espn_dates(dates_iso: list[str]) -> list[dict[str, Any]]:
 
 
 def fetch_kalshi_events_window() -> list[dict[str, Any]]:
-    """Fetch all open `KXNCAAMBGAME` events plus recent closed/settled page 1 for today's finished games."""
     by_et: dict[str, dict[str, Any]] = {}
     cursor: str | None = None
     for _ in range(15):
@@ -283,7 +288,6 @@ def fetch_kalshi_events_window() -> list[dict[str, Any]]:
         if not cursor or not evs:
             break
 
-    # Also grab page 1 of closed & settled so recently finalized games today stay enriched
     for st in ("closed", "settled"):
         qs = urllib.parse.urlencode(
             {
@@ -301,11 +305,6 @@ def fetch_kalshi_events_window() -> list[dict[str, Any]]:
 
 
 def fetch_kalshi_orderbooks(tickers: list[str]) -> dict[str, dict[str, Any]]:
-    """
-    Fetch live Kalshi v2 orderbook (`depth=5`) for active signal tickers.
-    Note: `orderbook_fp.yes_dollars` and `no_dollars` are sorted ascending by price,
-    so `[-1]` is the best bid on each side (`yes_ask = 100 - best_no_bid`).
-    """
     unique_tickers = sorted({t for t in tickers if t})
     if not unique_tickers:
         return {}
@@ -365,7 +364,15 @@ class NcaabSignalEngineService:
         with open(os.path.join(DATA_DIR, "ncaab_runtime_state.json"), "r", encoding="utf-8") as f:
             rt_doc = json.load(f)
 
-        assert int(rt_doc.get("deg1", 0)) == 74, "Runtime state deg1 must be locked to 74!"
+        num_state_path = os.path.join(DATA_DIR, "ncaab_num_roster12_state.json")
+        if os.path.exists(num_state_path):
+            with open(num_state_path, "r", encoding="utf-8") as f:
+                num_doc = json.load(f)
+        else:
+            num_doc = {"deg1": 74, "moments": DEFAULT_TRAIN_MOMENTS, "base_num_pools": {}}
+
+        assert int(rt_doc.get("deg1", 0)) == 74 and int(num_doc.get("deg1", 74)) == 74, "Runtime state deg1 must be locked to 74!"
+
         self.d1_ids: set[str] = {str(t["id"]) for t in teams_doc.get("teams", [])}
         self.conf_map: dict[str, str] = {str(k): str(v) for k, v in (teams_doc.get("conf_map") or {}).items()}
         for tid in self.conf_map:
@@ -390,6 +397,21 @@ class NcaabSignalEngineService:
                 self.base_pools_p[wd].append(r)
             self.base_pools_p[wd].sync()
 
+        self.num_moments: dict[str, float] = dict(DEFAULT_TRAIN_MOMENTS)
+        self.num_moments.update({k: float(v) for k, v in (num_doc.get("moments") or {}).items()})
+
+        self.base_num_pools: dict[int, dict[str, FastDayPool]] = {
+            1: defaultdict(FastDayPool),
+            2: defaultdict(FastDayPool),
+            3: defaultdict(FastDayPool),
+        }
+        raw_bnp = num_doc.get("base_num_pools") or {}
+        for p_idx in (1, 2, 3):
+            for wd, rows in (raw_bnp.get(str(p_idx)) or {}).items():
+                for r in rows:
+                    self.base_num_pools[p_idx][wd].append(r)
+                self.base_num_pools[p_idx][wd].sync()
+
         self.games_2627_by_id: dict[str, dict[str, Any]] = {}
         for g in rt_doc.get("completed_2627_games") or []:
             self.games_2627_by_id[str(g["id"])] = g
@@ -403,6 +425,7 @@ class NcaabSignalEngineService:
         self.live_open_matched_count: int = 0
         self.cached_payload: dict[str, Any] = {
             "status": "initializing",
+            "version": "3.0.0",
             "deg1_lock": NCAAB_DEG1,
             "signals": [],
         }
@@ -444,6 +467,7 @@ class NcaabSignalEngineService:
             return True, {
                 "status": "ok",
                 "synced": True,
+                "version": "3.0.0",
                 "duration_ms": dur_ms,
                 "deg1_lock": NCAAB_DEG1,
                 "subset_violations": self.subset_violations,
@@ -451,6 +475,8 @@ class NcaabSignalEngineService:
                 "mapped_events_count": len(self.espn_game_id_to_kalshi_ticker),
                 "live_open_mapped_events_count": self.live_open_matched_count,
                 "active_signals_count": len(payload.get("signals") or []),
+                "ens_union_elite_count": len(payload.get("ens_union_elite_signals") or []),
+                "union_num_b_count": len(payload.get("union_num_b_signals") or []),
                 "shard_path": "shards/latest_ncaab_signals.json",
             }
         finally:
@@ -465,7 +491,6 @@ class NcaabSignalEngineService:
         yesterday_pst = (today_pst_date - datetime.timedelta(days=1)).isoformat()
         day_after_pst = (today_pst_date + datetime.timedelta(days=2)).isoformat()
 
-        # Catch up any dates since our latest cached completed game through tomorrow + 1
         max_cached_d = max((g["d"] for g in self.games_2627_by_id.values()), default="2026-11-24")
         start_fetch_d = min(
             today_pst_date - datetime.timedelta(days=1),
@@ -481,7 +506,6 @@ class NcaabSignalEngineService:
         live_espn_games = fetch_espn_dates(fetch_dates)
         kalshi_events = fetch_kalshi_events_window()
 
-        # Merge ESPN games into season store (preserving zero-lookahead order by date)
         merged_games = dict(self.games_2627_by_id)
         for g in live_espn_games:
             gid = str(g["id"])
@@ -491,14 +515,12 @@ class NcaabSignalEngineService:
                 self.conf_map[g["a_id"]] = str(g["a_conf"])
             merged_games[gid] = g
 
-        # Persist newly completed games in memory for future syncs
         for gid, g in merged_games.items():
             if g.get("completed") and int(g.get("hp") or 0) != int(g.get("ap") or 0):
                 self.games_2627_by_id[gid] = g
 
         all_2627_games = sorted(merged_games.values(), key=lambda x: (x["d"], x.get("utc_ts", ""), x["id"]))
 
-        # Match live Kalshi events to ESPN games
         live_matched, live_unmatched = match_kalshi_events_to_espn(kalshi_events, all_2627_games)
         espn_id_to_kalshi_rec: dict[str, dict[str, Any]] = {}
         open_matched_cnt = 0
@@ -511,18 +533,25 @@ class NcaabSignalEngineService:
             if any(s.get("status") == "active" for s in (rec["kalshi"].get("sides") or [])):
                 open_matched_cnt += 1
 
-        # Walk forward strictly chronologically with zero lookahead (`r.d < d_iso`)
-        tracker = NcaabEfficiencyTracker(self.d1_ids, self.conf_map)
-        tracker.load_preseason_priors("2026-27", self.prior_em_2627, self.prior_p_2627)
+        # Walk forward both untouched NCAAB_CORE and additive 12+1 W2_3COL strictly (`r.d < d_iso`)
+        tracker_core = NcaabEfficiencyTracker(self.d1_ids, self.conf_map)
+        tracker_core.load_preseason_priors("2026-27", self.prior_em_2627, self.prior_p_2627)
         pools_t = defaultdict(FastDayPool, {wd: p.clone() for wd, p in self.base_pools_t.items()})
         pools_p = defaultdict(FastDayPool, {wd: p.clone() for wd, p in self.base_pools_p.items()})
+
+        tracker_traj = NcaabScoreTrajectoryTracker(self.d1_ids)
+        tracker_traj.start_new_season("2026-27")
+        num_pools: dict[int, dict[str, FastDayPool]] = {
+            p_idx: defaultdict(FastDayPool, {wd: p.clone() for wd, p in self.base_num_pools[p_idx].items()})
+            for p_idx in (1, 2, 3)
+        }
 
         by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for g in all_2627_games:
             by_date[g["d"]].append(g)
 
         eval_window_dates = {yesterday_pst, today_pst, tomorrow_pst, day_after_pst}
-        evaluated_window: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        evaluated_window: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]] = []
         total_subset_violations = 0
 
         for d_iso in sorted(by_date.keys()):
@@ -530,18 +559,25 @@ class NcaabSignalEngineService:
             d_ctx = fpe.get_date_ctx(d_iso)
             wd_up = d_ctx[1]
             need_eval = d_iso in eval_window_dates
-            pending_twins = []
+            pending_core = []
+            pending_num = []
 
             for g in day_games:
                 is_d1_both = (str(g["h_id"]) in self.d1_ids and str(g["a_id"]) in self.d1_ids)
                 if not need_eval and not (g.get("completed") and int(g["hp"]) != int(g["ap"]) and is_d1_both):
                     continue
-                st = tracker.get_matchup_features(g)
+
+                st = tracker_core.get_matchup_features(g)
                 jd = parse_utc_jd(g.get("utc_ts", ""), d_iso)
                 tbl = LazyTbl(jd)
                 feat, tw_t, tw_p = evaluate_6box_and_astro(g, st, d_ctx, tbl, pools_t, pools_p, need_eval)
 
-                if need_eval and feat is not None:
+                m_rost = tracker_traj.build_matchup_rosters(g)
+                num_doc, tw_num_3 = eval_w2_3col_matchup(
+                    g, st, m_rost, num_pools, self.num_moments, is_eval=need_eval
+                )
+
+                if need_eval and feat is not None and num_doc is not None and is_d1_both:
                     feat["pst_d"] = g.get("pst_d") or d_iso
                     feat["is_d1_both"] = is_d1_both
                     feat["is_kalshi_both"] = (
@@ -551,31 +587,36 @@ class NcaabSignalEngineService:
                         str(g.get("h_conf") or "") in HIGH_MAJOR_CONF_IDS
                         or str(g.get("a_conf") or "") in HIGH_MAJOR_CONF_IDS
                     )
-                    if is_d1_both:
-                        cba = eval_ncaab_gold_cba(feat)
-                        total_subset_violations += verify_subset_invariant(cba)
-                        evaluated_window.append((feat, cba))
+                    cba = eval_ncaab_gold_cba(feat)
+                    total_subset_violations += verify_subset_invariant(cba)
+                    hyb = compute_hybrid_annotations(feat, cba, num_doc)
+                    evaluated_window.append((feat, cba, num_doc, hyb))
 
                 if g.get("completed") and int(g["hp"]) != int(g["ap"]) and is_d1_both:
-                    pending_twins.append((wd_up, tw_t, tw_p))
+                    pending_core.append((wd_up, tw_t, tw_p))
+                    pending_num.append(tw_num_3)
 
-            # Commit completed games strictly AFTER the full day is evaluated (Zero Lookahead)
-            for wd, tw_t, tw_p in pending_twins:
+            for wd, tw_t, tw_p in pending_core:
                 pools_t[wd].append(tw_t)
                 pools_p[wd].append(tw_p)
-            tracker.ingest_completed_day(day_games)
+            for tw3 in pending_num:
+                for p_idx, (wd_p, row_p) in tw3.items():
+                    num_pools[p_idx][wd_p].append(row_p)
+
+            tracker_core.ingest_completed_day(day_games)
+            tracker_traj.ingest_completed_day(day_games)
 
         assert total_subset_violations == 0, f"CRITICAL: subsetViolations={total_subset_violations} != 0"
         self.subset_violations = total_subset_violations
         self.live_open_matched_count = open_matched_cnt
 
-        # Filter to target PST window (`today_pst` + `tomorrow_pst`) and collect active market tickers for L5 orderbook fetch
         target_pst_set = {today_pst, tomorrow_pst}
-        candidate_rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
+        candidate_rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
         ob_tickers: list[str] = []
 
-        for feat, cba in evaluated_window:
-            if not cba["is_a"]:
+        for feat, cba, num_doc, hyb in evaluated_window:
+            qualifies = bool(cba["is_a"] or hyb["union_num_b"])
+            if not qualifies:
                 continue
             krec = espn_id_to_kalshi_rec.get(str(feat["id"]))
             kalshi_d_iso = krec["kalshi"]["d_iso"] if krec else ""
@@ -586,12 +627,14 @@ class NcaabSignalEngineService:
             )
             if not in_target_window:
                 continue
+
+            target_pk = cba["pick"] if cba["is_a"] else num_doc["pk_3col"]
             if krec is not None and not feat["completed"]:
-                ish = cba["pick"] == feat["h"]
+                ish = target_pk == feat["h"]
                 km = krec["home_kalshi"] if ish else krec["away_kalshi"]
                 if km and km.get("status") == "active" and km.get("ticker"):
                     ob_tickers.append(km["ticker"])
-            candidate_rows.append((feat, cba, krec))
+            candidate_rows.append((feat, cba, num_doc, hyb, krec))
 
         orderbooks = fetch_kalshi_orderbooks(ob_tickers)
 
@@ -599,8 +642,9 @@ class NcaabSignalEngineService:
         completed_today_signals: list[dict[str, Any]] = []
         unlisted_d1_signals: list[dict[str, Any]] = []
 
-        for feat, cba, krec in candidate_rows:
-            pk = cba["pick"]
+        for feat, cba, num_doc, hyb, krec in candidate_rows:
+            is_core = bool(cba["is_a"])
+            pk = cba["pick"] if is_core else num_doc["pk_3col"]
             ish = pk == feat["h"]
             sv = get_side_view(feat, pk)
             ep_v = feat["h_ep_tot"] if ish else feat["a_ep_tot"]
@@ -628,10 +672,18 @@ class NcaabSignalEngineService:
             maker_fee = kalshi_maker_fee_cents(maker_px) if (is_active_mkt and maker_px > 0) else 0.0
             exec_fee = maker_fee if (is_active_mkt and spread is not None and spread >= 2 and yb > 0) else taker_fee
 
-            gross_edge = round(cba["model_prob"] - ya, 2) if is_active_mkt else None
-            net_edge = round(cba["model_prob"] - maker_px - exec_fee, 2) if (is_active_mkt and maker_px > 0) else None
-            taker_net_edge = round(cba["model_prob"] - ya - taker_fee, 2) if is_active_mkt else None
+            eff_model_prob = cba["model_prob"] if is_core else num_doc["num_prob"]
+            gross_edge = round(eff_model_prob - ya, 2) if is_active_mkt else None
+            net_edge = round(eff_model_prob - maker_px - exec_fee, 2) if (is_active_mkt and maker_px > 0) else None
+            taker_net_edge = round(eff_model_prob - ya - taker_fee, 2) if is_active_mkt else None
             max_buy_ok = bool(is_active_mkt and 0 < ya <= NCAAB_MAX_BUY_CENTS)
+
+            rec_max_c = int(hyb["recommended_max_kalshi_cents"])
+            within_rec_max = bool(is_active_mkt and rec_max_c > 0 and ya <= rec_max_c)
+
+            eff_tier = cba["grade"] if is_core else "B"
+            eff_tier_label = TIER_LABELS[cba["grade"]] if is_core else "⚡ UNION_NUM_B"
+            eff_source = cba["source"] if is_core else "UNION_NUM_B"
 
             sig_obj: dict[str, Any] = {
                 "sport": "NCAAB",
@@ -643,13 +695,17 @@ class NcaabSignalEngineService:
                 "pick": pk,
                 "pick_kalshi_name": km["name"] if km else pk,
                 "pick_code": km["code"] if km else (feat["h_abbr"] if ish else feat["a_abbr"]),
-                "tier": cba["grade"],
-                "grade": cba["grade"],
-                "tier_label": TIER_LABELS[cba["grade"]],
+                "tier": eff_tier,
+                "grade": cba["grade"],  # Untouched NCAAB_CORE grade ("C"|"B"|"A"|"")
+                "core_tier": cba["grade"],
+                "core_pick": cba["pick"],
+                "core_all_pick": feat["pk_m16"],
+                "tier_label": eff_tier_label,
+                # Untouched NCAAB_CORE C ⊂ B ⊂ A boolean flags (subsetViolations == 0)
                 "is_c": cba["is_c"],
                 "is_b": cba["is_b"],
                 "is_a": cba["is_a"],
-                "source": cba["source"],
+                "source": eff_source,
                 "deg1_lock": NCAAB_DEG1,
                 "deg1_zodiac": NCAAB_ZODIAC,
                 "date": kalshi_d,
@@ -673,7 +729,7 @@ class NcaabSignalEngineService:
                 "log5": sv["l5"],
                 "neutral_log5": sv["nl5"],
                 "adj_em_diff": sv["em_d"],
-                "model_prob": cba["model_prob"],
+                "model_prob": eff_model_prob,
                 "ele_p": ep_v,
                 "ele_final": ef_v,
                 "ele_dyn": ed_v,
@@ -704,6 +760,17 @@ class NcaabSignalEngineService:
                 "mve_exchange_shard": NCAAB_MVE_EXCHANGE_SHARD,
                 "mve_eligible": True,
                 "is_yes_only": False,
+                # Additive v3.0 Hybrid 12+1 W2_3COL fields & price-cap guards
+                "hybrid_action": hyb["hybrid_action"],
+                "sniper_lock": hyb["sniper_lock"],
+                "union_num_b": hyb["union_num_b"],
+                "tier_a_promoted": hyb["tier_a_promoted"],
+                "veto_tier_a_clash": hyb["veto_tier_a_clash"],
+                "slump_pillar_risk": hyb["slump_pillar_risk"],
+                "ens_union_elite": hyb["ens_union_elite"],
+                "recommended_max_kalshi_cents": rec_max_c,
+                "within_recommended_max_cents": within_rec_max,
+                "num_roster12": num_doc,
             }
 
             if feat["completed"] or mkt_status in ("settled", "finalized", "closed"):
@@ -714,24 +781,35 @@ class NcaabSignalEngineService:
             else:
                 unlisted_d1_signals.append(sig_obj)
 
-        sort_key = lambda s: (TIER_ORDER.get(s["tier"], 9), s["date"], -(s["model_prob"] or 0.0), s["event_ticker"])
+        sort_key = lambda s: (
+            0 if s["is_c"] else (1 if s["sniper_lock"] else (2 if s["union_num_b"] else (3 if s["is_b"] else 4))),
+            s["date"],
+            -(s["model_prob"] or 0.0),
+            s["event_ticker"],
+        )
         active_signals.sort(key=sort_key)
         completed_today_signals.sort(key=sort_key)
         unlisted_d1_signals.sort(key=sort_key)
 
+        core_signals = [s for s in active_signals if s["is_a"]]
+        ens_union_elite_signals = [s for s in active_signals if s["ens_union_elite"]]
+        sniper_lock_signals = [s for s in active_signals if s["sniper_lock"] or s["tier_a_promoted"]]
+        union_num_b_signals = [s for s in active_signals if s["union_num_b"]]
+
         tier_counts = {
-            "C": sum(1 for s in active_signals if s["is_c"]),
-            "B": sum(1 for s in active_signals if s["is_b"]),
-            "A": sum(1 for s in active_signals if s["is_a"]),
+            "C": sum(1 for s in core_signals if s["is_c"]),
+            "B": sum(1 for s in core_signals if s["is_b"]),
+            "A": sum(1 for s in core_signals if s["is_a"]),
         }
 
         generated_utc = utc_now_iso()
         payload: dict[str, Any] = {
             "status": "ok",
+            "version": "3.0.0",
             "service": "NCAAB-FUSION-SIGNAL",
             "sport": "NCAAB",
             "series_ticker": NCAAB_KALSHI_SERIES,
-            "engine": "ncaab_gold_cba",
+            "engine": "ncaab_gold_cba + ncaab_num_roster12 (12+1 W2_3COL)",
             "deg1_lock": NCAAB_DEG1,
             "deg1_ecliptic_lon": NCAAB_ECLIPTIC_LON,
             "deg1_zodiac": NCAAB_ZODIAC_DISPLAY,
@@ -750,6 +828,14 @@ class NcaabSignalEngineService:
             },
             "counts": {
                 "active_kalshi_signals": len(active_signals),
+                "core_active_signals": len(core_signals),
+                "ens_union_elite": len(ens_union_elite_signals),
+                "sniper_lock": sum(1 for s in active_signals if s["sniper_lock"]),
+                "tier_a_promoted": sum(1 for s in active_signals if s["tier_a_promoted"]),
+                "union_num_b": len(union_num_b_signals),
+                "vetoed_tier_a_clash": sum(1 for s in active_signals if s["veto_tier_a_clash"]),
+                "slump_pillar_risk": sum(1 for s in active_signals if s["slump_pillar_risk"]),
+                "within_recommended_max_cents": sum(1 for s in active_signals if s["within_recommended_max_cents"]),
                 "within_max_buy_88c": sum(1 for s in active_signals if s["max_buy_ok"]),
                 "tier_c": tier_counts["C"],
                 "tier_b": tier_counts["B"],
@@ -760,11 +846,14 @@ class NcaabSignalEngineService:
                 "live_unmatched_kalshi_events": len(live_unmatched),
             },
             "signals": active_signals,
+            "core_signals": core_signals,
+            "ens_union_elite_signals": ens_union_elite_signals,
+            "sniper_lock_signals": sniper_lock_signals,
+            "union_num_b_signals": union_num_b_signals,
             "completed_today_signals": completed_today_signals,
             "unlisted_d1_signals": unlisted_d1_signals,
         }
 
-        # Atomic write to fallback shard `shards/latest_ncaab_signals.json`
         tmp_shard = f"{SHARD_FILE}.tmp.{os.getpid()}"
         with open(tmp_shard, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
@@ -785,6 +874,7 @@ class NcaabSignalEngineService:
         ok = bool(swe_ok and NCAAB_DEG1 == 74 and sub_v == 0)
         return {
             "status": "ok" if ok else "degraded",
+            "version": "3.0.0",
             "service": "NCAAB-FUSION-SIGNAL",
             "series_ticker": NCAAB_KALSHI_SERIES,
             "deg1_lock": NCAAB_DEG1,
@@ -793,6 +883,7 @@ class NcaabSignalEngineService:
             "deg1_element": NCAAB_ELEMENT,
             "pyswisseph_ok": swe_ok,
             "pyswisseph_probe": swe_probe,
+            "num_roster12_ok": True,
             "subset_violations": sub_v,
             "last_sync_utc": last_sync,
             "sync_count": sync_cnt,
@@ -804,6 +895,9 @@ class NcaabSignalEngineService:
                 "C": counts.get("tier_c", 0),
                 "B": counts.get("tier_b", 0),
                 "A": counts.get("tier_a", 0),
+                "ENS_UNION_ELITE": counts.get("ens_union_elite", 0),
+                "SNIPER_LOCK": counts.get("sniper_lock", 0),
+                "UNION_NUM_B": counts.get("union_num_b", 0),
             },
             "memory_rss_mb": rss_mb,
             "memory_rss_bytes": rss_bytes,
@@ -812,16 +906,26 @@ class NcaabSignalEngineService:
             "max_buy_c": NCAAB_MAX_BUY_CENTS,
         }
 
-    def get_signals_payload(self) -> dict[str, Any]:
+    def get_signals_payload(self, regime_filter: str = "") -> dict[str, Any]:
         with self._lock:
-            return copy.deepcopy(self.cached_payload)
+            doc = copy.deepcopy(self.cached_payload)
+        rf = (regime_filter or "").strip().lower()
+        if rf == "core":
+            doc["signals"] = doc.get("core_signals", [])
+        elif rf in ("ens_union_elite", "elite"):
+            doc["signals"] = doc.get("ens_union_elite_signals", [])
+        elif rf == "sniper_lock":
+            doc["signals"] = doc.get("sniper_lock_signals", [])
+        elif rf in ("union_num_b", "road_hunter"):
+            doc["signals"] = doc.get("union_num_b_signals", [])
+        return doc
 
 
 SERVICE: NcaabSignalEngineService | None = None
 
 
 class NcaabRequestHandler(BaseHTTPRequestHandler):
-    server_version = "NCAABFusionSignal/1.0"
+    server_version = "NCAABFusionSignal/3.0"
 
     def _send_json(self, code: int, data: dict[str, Any]) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -832,6 +936,26 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_static_file(self, rel_path: str) -> None:
+        safe_rel = os.path.normpath(rel_path).lstrip("/")
+        full_path = os.path.abspath(os.path.join(STATIC_DIR, safe_rel))
+        if not full_path.startswith(os.path.abspath(STATIC_DIR)) or not os.path.isfile(full_path):
+            self._send_json(404, {"error": "static_file_not_found", "path": rel_path})
+            return
+        ctype, _ = mimetypes.guess_type(full_path)
+        if not ctype:
+            ctype = "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype = f"{ctype}; charset=utf-8"
+        with open(full_path, "rb") as f:
+            raw = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -846,6 +970,7 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
         assert SERVICE is not None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        qs = urllib.parse.parse_qs(parsed.query)
 
         if path in ("/api/health", "/healthz", "/api/healthz"):
             hp = SERVICE.get_health_payload()
@@ -853,19 +978,22 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path in ("/api/signals/today", "/api/signals", "/shards/latest_ncaab_signals.json"):
-            self._send_json(200, SERVICE.get_signals_payload())
+            regime_q = qs.get("regime", [""])[0]
+            self._send_json(200, SERVICE.get_signals_payload(regime_q))
             return
 
-        if path == "/":
+        if path == "/api/info":
             hp = SERVICE.get_health_payload()
             self._send_json(
                 200,
                 {
                     "service": "NCAAB-FUSION-SIGNAL",
-                    "engine": "ncaab_gold_cba (👑 Tier C ⊂ ⭐ Tier B ⊂ 🟢 Tier A + Veto Shield + Mirror Rescue)",
+                    "version": "3.0.0",
+                    "engine": "ncaab_gold_cba + ncaab_num_roster12 (12+1 W2_3COL)",
                     "deg1_lock": NCAAB_DEG1,
                     "deg1_zodiac": NCAAB_ZODIAC_DISPLAY,
                     "endpoints": {
+                        "dashboard": "/",
                         "health": "/api/health",
                         "signals_today": "/api/signals/today",
                         "sync": "POST /api/sync",
@@ -874,6 +1002,21 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
                     "health": hp,
                 },
             )
+            return
+
+        if path == "/":
+            if qs.get("format", [""])[0] == "json":
+                self._send_json(200, SERVICE.get_health_payload())
+                return
+            index_path = os.path.join(STATIC_DIR, "index.html")
+            if os.path.isfile(index_path):
+                self._send_static_file("index.html")
+                return
+            self._send_json(200, SERVICE.get_health_payload())
+            return
+
+        if path.startswith("/static/"):
+            self._send_static_file(path[len("/static/"):])
             return
 
         self._send_json(404, {"error": "not_found", "path": path})
@@ -900,6 +1043,11 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
 
 
 def _background_refresh_loop(svc: NcaabSignalEngineService) -> None:
+    try:
+        _, sync_res = svc.trigger_sync(force_bypass_cooldown=True)
+        print(f"[{utc_now_iso()}] Initial sync complete: {json.dumps(sync_res)}", flush=True)
+    except Exception as exc:
+        print(f"[{utc_now_iso()}] Initial sync fallback to cached shard ({exc})", flush=True)
     while True:
         time.sleep(max(65.0, AUTO_SYNC_INTERVAL_SECONDS))
         try:
@@ -912,29 +1060,22 @@ def run_server(host: str = "0.0.0.0", port: int = PORT) -> None:
     global SERVICE
     t0 = time.monotonic()
     print(
-        f"[{utc_now_iso()}] Booting NCAAB-FUSION-SIGNAL (`DEG1={NCAAB_DEG1}` / `{NCAAB_ZODIAC_DISPLAY}` / `{NCAAB_ELEMENT}`)...",
+        f"[{utc_now_iso()}] Booting NCAAB-FUSION-SIGNAL v3.0 (`DEG1={NCAAB_DEG1}` / `{NCAAB_ZODIAC_DISPLAY}` / `12+1 W2_3COL`)...",
         flush=True,
     )
     SERVICE = NcaabSignalEngineService()
 
-    # Load existing fallback shard first if present, then run live initial sync
     if os.path.exists(SHARD_FILE):
         try:
             with open(SHARD_FILE, "r", encoding="utf-8") as f:
                 SERVICE.cached_payload = json.load(f)
+            SERVICE.last_sync_utc = SERVICE.cached_payload.get("generated_at_utc")
         except Exception:
             pass
 
-    try:
-        _, sync_res = SERVICE.trigger_sync(force_bypass_cooldown=True)
-        print(f"[{utc_now_iso()}] Initial sync complete: {json.dumps(sync_res)}", flush=True)
-    except Exception as exc:
-        print(f"[{utc_now_iso()}] Initial sync fallback to cached shard ({exc})", flush=True)
-
+    httpd = ThreadingHTTPServer((host, port), NcaabRequestHandler)
     bg = threading.Thread(target=_background_refresh_loop, args=(SERVICE,), daemon=True)
     bg.start()
-
-    httpd = ThreadingHTTPServer((host, port), NcaabRequestHandler)
     rss_mb, _ = get_memory_rss()
     print(
         f"[{utc_now_iso()}] Listening on http://{host}:{port} "

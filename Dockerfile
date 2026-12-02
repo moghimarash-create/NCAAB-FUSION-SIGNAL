@@ -25,6 +25,7 @@ WORKDIR /app
 COPY src ./src
 COPY data ./data
 COPY shards ./shards
+COPY static ./static
 COPY main.py requirements.txt ./
 
 ENV PYTHONUNBUFFERED=1
