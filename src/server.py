@@ -139,6 +139,11 @@ def kalshi_maker_fee_cents(price_cents: int) -> float:
 
 _HTTP_LOCAL = threading.local()
 
+ESPN_SCOREBOARD_URLS = (
+    "https://site.web.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard",
+    "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard",
+)
+
 
 def _get_http_session() -> requests.Session:
     sess = getattr(_HTTP_LOCAL, "session", None)
@@ -146,7 +151,10 @@ def _get_http_session() -> requests.Session:
         sess = requests.Session()
         sess.headers.update(
             {
-                "User-Agent": "Mozilla/5.0 (compatible; NCAAB-Fusion-Signal/3.1)",
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
                 "Accept": "application/json",
                 "Accept-Encoding": "gzip, deflate",
             }
@@ -167,7 +175,7 @@ def http_get_json(
             resp = sess.get(url, params=params, timeout=timeout)
             if resp.status_code == 200:
                 return resp.json()
-            if resp.status_code in (429, 500, 502, 503, 504) and att < retries - 1:
+            if resp.status_code in (202, 429, 500, 502, 503, 504) and att < retries - 1:
                 time.sleep(0.35 * (att + 1))
                 continue
             return None
@@ -265,8 +273,13 @@ def fetch_espn_dates(dates_iso: list[str]) -> list[dict[str, Any]]:
 
     def _fetch_one(d_iso: str) -> list[dict[str, Any]]:
         ds = d_iso.replace("-", "")
-        url = "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard"
-        doc = http_get_json(url, params={"dates": ds, "groups": "50", "limit": "500"}, timeout=18.0, retries=3)
+        doc: dict[str, Any] | None = None
+        for url in ESPN_SCOREBOARD_URLS:
+            cand = http_get_json(url, params={"dates": ds, "groups": "50", "limit": "500"}, timeout=16.0, retries=2)
+            if cand and isinstance(cand.get("events"), list):
+                doc = cand
+                if cand["events"]:
+                    break
         if not doc:
             return []
         rows = []
@@ -549,6 +562,8 @@ class NcaabSignalEngineService:
         self.games_2627_by_id: dict[str, dict[str, Any]] = {}
         for g in rt_doc.get("completed_2627_games") or []:
             self.games_2627_by_id[str(g["id"])] = g
+        for g in rt_doc.get("scheduled_2627_games") or []:
+            self.games_2627_by_id.setdefault(str(g["id"]), g)
 
         self._lock = threading.Lock()
         self._sync_in_progress = False
@@ -560,6 +575,7 @@ class NcaabSignalEngineService:
         self.live_open_unmatched_count: int = 0
         self.open_kalshi_markets_count: int = 0
         self.kalshi_market_pages_fetched: int = 0
+        self.espn_live_fetched_count: int = 0
         self.cached_payload: dict[str, Any] = {
             "status": "initializing",
             "version": "3.1.0",
@@ -609,6 +625,7 @@ class NcaabSignalEngineService:
                 "deg1_lock": NCAAB_DEG1,
                 "subset_violations": self.subset_violations,
                 "last_sync_utc": self.last_sync_utc,
+                "espn_live_fetched_count": self.espn_live_fetched_count,
                 "mapped_events_count": len(self.espn_game_id_to_kalshi_ticker),
                 "live_open_mapped_events_count": self.live_open_matched_count,
                 "live_open_unmatched_events_count": self.live_open_unmatched_count,
@@ -683,6 +700,7 @@ class NcaabSignalEngineService:
                     fetch_dates_set.add(cand_d.isoformat())
 
         live_espn_games = fetch_espn_dates(sorted(fetch_dates_set))
+        self.espn_live_fetched_count = len(live_espn_games)
 
         # Persist both completed and scheduled/in-progress ESPN games so transient blips never drop scheduled slates
         for g in live_espn_games:
