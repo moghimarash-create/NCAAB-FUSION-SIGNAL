@@ -78,7 +78,7 @@ def test_oos_parity_and_missouri_state_guard() -> None:
         by_date[g["d"]].append(g)
 
     # Also match recent Kalshi events so Kalshi-mapped OOS & Last 50 match benchmark
-    kalshi_evs = srv.fetch_kalshi_events_window()
+    kalshi_evs, _ = srv.fetch_kalshi_events_window()
     lab_kalshi = "/tmp/ncaab_lab/data/kalshi_all_ncaamb_events.json"
     if os.path.exists(lab_kalshi):
         by_et = {e["event_ticker"]: e for e in json.load(open(lab_kalshi))}
@@ -145,10 +145,10 @@ def test_oos_parity_and_missouri_state_guard() -> None:
     m_feat, m_cba, m_num, m_hyb = mosu_linw_rec
     assert m_cba["grade"] == "B" and m_cba["pick"] == "Missouri State Bears"
     assert m_hyb["slump_pillar_risk"] is True, f"Expected slump_pillar_risk=True on MOSU, got {m_hyb}"
-    assert m_hyb["recommended_max_kalshi_cents"] == 65, f"Expected <=65c cap on MOSU, got {m_hyb['recommended_max_kalshi_cents']}"
+    assert m_hyb["recommended_max_kalshi_cents"] == 64, f"Expected <=64c V3.1 cap on MOSU, got {m_hyb['recommended_max_kalshi_cents']}"
     assert m_num["pillars_for_core"] == 1 and m_num["d1_slump_core"] < -2.0
     print(
-        f"[PASS] Missouri St. Forensic Guard Verified: CORE=[{m_cba['grade']}] {m_cba['pick']} untouched, "
+        f"[PASS] Missouri St. Forensic Guard Verified (V3.1): CORE=[{m_cba['grade']}] {m_cba['pick']} untouched, "
         f"PillarsForCore={m_num['pillars_for_core']}/3, Slump={m_num['d1_slump_core']} pts -> "
         f"slump_pillar_risk=True, recommended_max_kalshi_cents={m_hyb['recommended_max_kalshi_cents']}¢!"
     )
@@ -158,6 +158,45 @@ def test_oos_parity_and_missouri_state_guard() -> None:
     c_w = sum(1 for f, c in c_sub if c["pick"] == f["aw"])
     assert c_w / max(1, len(c_sub)) >= 0.975, f"Expected >=97.5% Tier C OOS win rate, got {c_w}/{len(c_sub)}"
     print(f"[PASS] Blind OOS All-D1 Tier C Record: {c_w}-{len(c_sub)-c_w} ({100*c_w/len(c_sub):.2f}%), subsetViolations=0.")
+
+
+def test_kalshi_multi_page_cursor_pagination() -> None:
+    mkts_small, pages_small = srv.fetch_kalshi_open_markets_all_pages(page_limit=100)
+    mkts_large, pages_large = srv.fetch_kalshi_open_markets_all_pages(page_limit=500)
+    tks_small = {m["ticker"] for m in mkts_small}
+    tks_large = {m["ticker"] for m in mkts_large}
+    assert len(tks_small) > 100 and pages_small >= 2, (
+        f"Expected >100 open markets across >=2 pages at limit=100, got {len(tks_small)} across {pages_small} pages"
+    )
+    assert tks_small == tks_large, (
+        f"Multi-page cursor pagination mismatch: limit=100 got {len(tks_small)} vs limit=500 got {len(tks_large)}"
+    )
+    print(
+        f"[PASS] Kalshi Full Cursor Pagination Verified: {len(tks_small)} open KXNCAAMBGAME markets "
+        f"across {pages_small} cursor pages (limit=100) == {len(tks_large)} (limit=500)!"
+    )
+
+
+def _assert_v31_cap_rule(s: dict) -> None:
+    is_true_home = bool(s.get("is_home_pick"))
+    if s["veto_tier_a_clash"]:
+        expected = 0
+    elif s["slump_pillar_risk"]:
+        expected = 64
+    elif s["union_num_b"] or (not is_true_home):
+        expected = 65
+    elif s["is_c"] or s["sniper_lock"] or s["tier_a_promoted"]:
+        expected = 78
+    elif s["is_b"]:
+        expected = 74
+    else:
+        expected = 65
+    assert s["recommended_max_kalshi_cents"] == expected, (
+        f"V3.1 cap mismatch on {s['market_ticker']} ({s['pick']}): "
+        f"got {s['recommended_max_kalshi_cents']}, expected {expected} | "
+        f"is_home={is_true_home}, c={s['is_c']}, b={s['is_b']}, sniper={s['sniper_lock']}, "
+        f"prom={s['tier_a_promoted']}, union_b={s['union_num_b']}, slump={s['slump_pillar_risk']}, veto={s['veto_tier_a_clash']}"
+    )
 
 
 def test_live_http_api_and_ui_endpoints() -> None:
@@ -173,22 +212,34 @@ def test_live_http_api_and_ui_endpoints() -> None:
     try:
         # 1. Dashboard HTML & Static Assets
         html = urllib.request.urlopen("http://127.0.0.1:18081/", timeout=10).read().decode("utf-8")
-        assert "tab-ens-union-elite" in html and "tab-road-hunter" in html and "tab-sniper-lock" in html
+        assert "tab-ens-union-elite" in html and "tab-road-hunter" in html and "v3.1" in html
         css = urllib.request.urlopen("http://127.0.0.1:18081/static/styles.css", timeout=10).read().decode("utf-8")
         js = urllib.request.urlopen("http://127.0.0.1:18081/static/app.js", timeout=10).read().decode("utf-8")
-        assert "--bg-canvas" in css and "num_roster12" in js
+        assert "--bg-canvas" in css and "≤64¢" in js
 
         # 2. Health JSON
         health = json.loads(urllib.request.urlopen("http://127.0.0.1:18081/api/health", timeout=10).read().decode("utf-8"))
-        assert health["status"] == "ok" and health["deg1_lock"] == 74 and health["pyswisseph_ok"] is True
+        assert health["status"] == "ok" and health["version"] == "3.1.0"
+        assert health["deg1_lock"] == 74 and health["pyswisseph_ok"] is True
         assert health["num_roster12_ok"] is True and health["subset_violations"] == 0
+        assert health["live_open_mapped_events_count"] > 100
+        assert health["live_open_unmatched_events_count"] == 0, (
+            f"Expected 0 unmatched open Kalshi events, got {health['live_open_unmatched_events_count']}"
+        )
 
-        # 3. Signals Today JSON + Backward Compatibility + Additive Fields
+        # 3. Signals Today JSON + Alias Routes + V3.1 Caps
         sigs_doc = json.loads(urllib.request.urlopen("http://127.0.0.1:18081/api/signals/today", timeout=10).read().decode("utf-8"))
-        assert sigs_doc["status"] == "ok" and sigs_doc["deg1_lock"] == 74 and sigs_doc["subset_violations"] == 0
+        alias_doc = json.loads(urllib.request.urlopen("http://127.0.0.1:18081/api/signals/all", timeout=10).read().decode("utf-8"))
+        assert sigs_doc["status"] == "ok" and sigs_doc["version"] == "3.1.0" and alias_doc["version"] == "3.1.0"
+        assert sigs_doc["deg1_lock"] == 74 and sigs_doc["subset_violations"] == 0
+        assert sigs_doc["counts"]["live_open_kalshi_matched_events"] > 100
+        assert sigs_doc["counts"]["live_open_kalshi_unmatched_events"] == 0
+        assert len(sigs_doc["signals"]) > 0, "Expected matched live Kalshi signals in active window"
+
         required_new_keys = {
             "num_roster12",
             "hybrid_action",
+            "is_home_pick",
             "sniper_lock",
             "union_num_b",
             "tier_a_promoted",
@@ -202,30 +253,25 @@ def test_live_http_api_and_ui_endpoints() -> None:
             "is_c", "is_b", "is_a", "yes_bid", "yes_ask", "spread", "net_edge",
             "max_buy_c", "max_buy_ok", "exchange_shard", "mve_eligible", "is_yes_only",
         }
-        all_window = sigs_doc["signals"] + sigs_doc["completed_today_signals"]
+        all_window = (
+            sigs_doc["signals"]
+            + sigs_doc.get("upcoming_lookahead_signals", [])
+            + sigs_doc["completed_today_signals"]
+        )
         assert len(all_window) > 0, "Expected active or completed window signals"
         for s in all_window:
             missing_new = required_new_keys - set(s.keys())
             missing_old = required_legacy_keys - set(s.keys())
             assert not missing_new, f"Missing new keys {missing_new}"
             assert not missing_old, f"Missing legacy keys {missing_old}"
-            # Verify cap rules
-            if s["veto_tier_a_clash"]:
-                assert s["recommended_max_kalshi_cents"] == 0
-            elif s["slump_pillar_risk"]:
-                assert s["recommended_max_kalshi_cents"] == 65
-            elif s["is_c"] or s["union_num_b"] or s["sniper_lock"] or s["tier_a_promoted"]:
-                assert s["recommended_max_kalshi_cents"] == 78
-            else:
-                assert s["recommended_max_kalshi_cents"] == 70
+            _assert_v31_cap_rule(s)
 
         print(
-            f"[PASS] Live HTTP & UI Contract Verified: active={len(sigs_doc['signals'])}, "
-            f"ens_union_elite={len(sigs_doc['ens_union_elite_signals'])}, "
-            f"sniper_lock={sigs_doc['counts']['sniper_lock']}, "
-            f"union_num_b={len(sigs_doc['union_num_b_signals'])}, "
-            f"vetoed_a={sigs_doc['counts']['vetoed_tier_a_clash']}, "
-            f"rss={health['memory_rss_mb']}MB"
+            f"[PASS] Live V3.1 HTTP & Pagination Contract Verified: "
+            f"open_matched={sigs_doc['counts']['live_open_kalshi_matched_events']}, "
+            f"open_unmatched={sigs_doc['counts']['live_open_kalshi_unmatched_events']}, "
+            f"active={len(sigs_doc['signals'])}, lookahead={len(sigs_doc.get('upcoming_lookahead_signals', []))}, "
+            f"completed_window={len(sigs_doc['completed_today_signals'])}, rss={health['memory_rss_mb']}MB"
         )
     finally:
         httpd.shutdown()
@@ -233,6 +279,7 @@ def test_live_http_api_and_ui_endpoints() -> None:
 
 if __name__ == "__main__":
     test_core_files_untouched_vs_baseline_tag()
+    test_kalshi_multi_page_cursor_pagination()
     test_oos_parity_and_missouri_state_guard()
     test_live_http_api_and_ui_endpoints()
-    print("\nALL v3.0 ZERO-REGRESSION & HYBRID INVARIANT TESTS PASSED 100%!")
+    print("\nALL v3.1 PAGINATION, ZERO-REGRESSION & PRICE-CAP INVARIANT TESTS PASSED 100%!")

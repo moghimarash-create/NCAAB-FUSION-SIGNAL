@@ -791,19 +791,26 @@ def compute_hybrid_annotations(
     else:
         hybrid_action = "HOLD"
 
-    # Recommended Kalshi Max Buy Cap (cents):
-    # - Vetoed Tier A-Only Clash -> 0¢
-    # - Slump + Pillar Warning (`⚠ SLUMP_PILLAR_RISK`) -> strict <= 65¢ cap
-    # - Approved Elite / Dual-Lock / Road-Hunter (`👑 Tier C`, `⚡ UNION_NUM_B`, `🎯 SNIPER_LOCK`, `🎯 TIER_A_PROMOTED`) -> <= 78¢ cap
-    # - Standard non-locked `Tier B` / `Tier A` -> strict <= 70¢ cap
+    is_true_home = bool((active_pk == h_name) and (not feat.get("neutral")))
+
+    # V3.1 Recommended Kalshi Max Buy Cap (cents):
+    # - 0¢ : Vetoed Tier A-Only Clash (`veto_tier_a_clash`) or `HOLD`
+    # - 64¢: Slump + Pillar Warning (`⚠ SLUMP_PILLAR_RISK`)
+    # - 65¢: Road / Neutral (`not is_true_home`) or `⚡ UNION_NUM_B` (or unpromoted Tier A)
+    # - 78¢: Healthy Home `Tier C` / `Sniper` (`👑 Tier C`, `🎯 SNIPER_LOCK`, `🎯 TIER_A_PROMOTED`)
+    # - 74¢: Healthy Home `Tier B` (`⭐ Tier B`)
     if veto_tier_a_clash or hybrid_action == "HOLD":
         rec_max_c = 0
     elif slump_pillar_risk:
+        rec_max_c = 64
+    elif union_num_b or (not is_true_home):
         rec_max_c = 65
-    elif core_is_c or union_num_b or sniper_lock or tier_a_promoted:
+    elif core_is_c or sniper_lock or tier_a_promoted:
         rec_max_c = 78
+    elif core_is_b:
+        rec_max_c = 74
     else:
-        rec_max_c = 70
+        rec_max_c = 65
 
     num_doc["pillars_for_pick"] = pillars_for_pick
     num_doc["pillars_for_core"] = pillars_for_core
@@ -812,6 +819,7 @@ def compute_hybrid_annotations(
 
     return {
         "hybrid_action": hybrid_action,
+        "is_home_pick": is_true_home,
         "sniper_lock": sniper_lock,
         "union_num_b": union_num_b,
         "tier_a_promoted": tier_a_promoted,

@@ -159,6 +159,8 @@ KALSHI_TO_ESPN_NAME_ALIASES = {
     "navy": {"navy"},
     "air force": {"air force"},
     "detroit mercy": {"detroit mercy", "detroit"},
+    "southern university": {"southern"},
+    "champion christian college": {"champion christian"},
 }
 
 KALSHI_CODE_TO_ESPN_ABBR = {

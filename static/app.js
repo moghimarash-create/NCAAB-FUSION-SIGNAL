@@ -123,7 +123,7 @@
       out.push('<span class="badge badge-crimson">🛡️ VETOED_A_CLASH</span>');
     }
     if (s.slump_pillar_risk) {
-      out.push('<span class="badge badge-amber">⚠ SLUMP_PILLAR_RISK (≤65¢)</span>');
+      out.push('<span class="badge badge-amber">⚠ SLUMP_PILLAR_RISK (≤64¢)</span>');
     }
 
     const nr = s.num_roster12;

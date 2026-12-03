@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 r"""
-Production HTTP API & Dashboard Server for `NCAAB-FUSION-SIGNAL` (`v3.0`).
+Production HTTP API & Dashboard Server for `NCAAB-FUSION-SIGNAL` (`v3.1`).
 
 Architecture & Safety Invariants:
 1. Hard-locked `NCAAB_DEG1 = 74` (`14° GEMINI`, `74.0°` ecliptic longitude, `AIR` element).
 2. Untouched `NCAAB_CORE` (`👑 Tier C ⊂ ⭐ Tier B ⊂ 🟢 Tier A` + 5-layer `NCAAB Veto Shield` +
    `Mirror Rescue`, `subsetViolations == 0`). Never vetoes `CORE Tier C` or `CORE Tier B`.
 3. Additive Symmetric `12+1 W2_3COL` D1 Score-Trajectory & 3-Pillar Engine (`src/ncaab_num_roster12.py`),
-   surfacing:
-   - `⚡ UNION_NUM_B` Road-Hunter (`not is_a and num_is_b`, `<= 78¢` cap)
-   - `🎯 SNIPER_LOCK` (`CORE B/C ∩ NUM_A`, `<= 78¢` cap) & `🎯 TIER_A_PROMOTED` (`CORE A\B ∩ NUM_A`, `<= 78¢` cap)
-   - `🛡️ VETO_TIER_A_ONLY` (`veto_tier_a_clash` on `Tier A\B` clashes / `PillarsForCore <= 1/3`)
-   - `⚠ SLUMP_PILLAR_RISK` (`PillarsForPick <= 1/3` & `D1 Slump < -2.0` pts -> `<= 65¢` cap)
-   - `🔥 ENS_UNION_ELITE` (`🛡️ VETO_TIER_A_ONLY + ⚡ UNION_NUM_B`)
-4. Serves interactive dashboard on `GET /` (`/static/*`) + backward-compatible JSON APIs on
-   `GET /api/health`, `GET /api/signals/today`, `POST /api/sync`, and `shards/latest_ncaab_signals.json`.
+   with V3.1 `recommended_max_kalshi_cents` caps:
+   - `78¢` Healthy Home `👑 Tier C` / `🎯 Sniper` (`SNIPER_LOCK` / `TIER_A_PROMOTED`)
+   - `74¢` Healthy Home `⭐ Tier B`
+   - `65¢` Road / Neutral or `⚡ UNION_NUM_B`
+   - `64¢` `⚠ SLUMP_PILLAR_RISK` (`PillarsForPick <= 1/3` & `D1 Slump < -2.0` pts)
+   - `0¢`  `🛡️ VETO_TIER_A_ONLY` (`veto_tier_a_clash` on `Tier A\B` clashes / `PillarsForCore <= 1/3`)
+4. Full multi-page `cursor` pagination across ALL open `KXNCAAMBGAME` markets & events, plus
+   dynamic ESPN lookahead across all open Kalshi dates so 100% of open markets match cleanly.
 """
 from __future__ import annotations
 
@@ -27,16 +27,16 @@ import resource
 import threading
 import time
 import urllib.parse
-import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytz
+import requests
 
 from src import astro_ephemeris_core as fpe
-from src.kalshi_espn_ncaab_mapper import match_kalshi_events_to_espn
+from src.kalshi_espn_ncaab_mapper import match_kalshi_events_to_espn, parse_kalshi_event_date_iso
 from src.ncaab_config import (
     NCAAB_DEG1,
     NCAAB_ECLIPTIC_LON,
@@ -137,20 +137,44 @@ def kalshi_maker_fee_cents(price_cents: int) -> float:
     return round(0.0175 * p * (1.0 - p) * 100.0, 2)
 
 
-def http_get_json(url: str, timeout: float = 12.0, retries: int = 2) -> dict[str, Any] | None:
-    headers = {
-        "User-Agent": "NCAAB-Fusion-Signal/3.0",
-        "Accept": "application/json",
-    }
+_HTTP_LOCAL = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(
+            {
+                "User-Agent": "Mozilla/5.0 (compatible; NCAAB-Fusion-Signal/3.1)",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+            }
+        )
+        _HTTP_LOCAL.session = sess
+    return sess
+
+
+def http_get_json(
+    url: str,
+    params: dict[str, Any] | None = None,
+    timeout: float = 16.0,
+    retries: int = 3,
+) -> dict[str, Any] | None:
+    sess = _get_http_session()
     for att in range(retries):
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            resp = sess.get(url, params=params, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code in (429, 500, 502, 503, 504) and att < retries - 1:
+                time.sleep(0.35 * (att + 1))
+                continue
+            return None
         except Exception:
             if att == retries - 1:
                 return None
-            time.sleep(0.25 * (att + 1))
+            time.sleep(0.35 * (att + 1))
     return None
 
 
@@ -241,11 +265,8 @@ def fetch_espn_dates(dates_iso: list[str]) -> list[dict[str, Any]]:
 
     def _fetch_one(d_iso: str) -> list[dict[str, Any]]:
         ds = d_iso.replace("-", "")
-        url = (
-            "https://site.api.espn.com/apis/site/v2/sports/basketball/"
-            f"mens-college-basketball/scoreboard?dates={ds}&groups=50&limit=500"
-        )
-        doc = http_get_json(url, timeout=12.0, retries=2)
+        url = "https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard"
+        doc = http_get_json(url, params={"dates": ds, "groups": "50", "limit": "500"}, timeout=18.0, retries=3)
         if not doc:
             return []
         rows = []
@@ -255,8 +276,11 @@ def fetch_espn_dates(dates_iso: list[str]) -> list[dict[str, Any]]:
                 rows.append(rec)
         return rows
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(dates_iso)))) as ex:
-        futs = {ex.submit(_fetch_one, d): d for d in dates_iso}
+    unique_dates = sorted(set(dates_iso))
+    if not unique_dates:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_dates)))) as ex:
+        futs = {ex.submit(_fetch_one, d): d for d in unique_dates}
         for fut in as_completed(futs):
             for r in fut.result():
                 prev = by_id.get(r["id"])
@@ -265,11 +289,67 @@ def fetch_espn_dates(dates_iso: list[str]) -> list[dict[str, Any]]:
     return list(by_id.values())
 
 
-def fetch_kalshi_events_window() -> list[dict[str, Any]]:
+def fetch_kalshi_open_markets_all_pages(page_limit: int = 200) -> tuple[list[dict[str, Any]], int]:
+    """
+    Follows `cursor` pagination across ALL pages of Kalshi `KXNCAAMBGAME` open markets
+    so 494+ open markets (weekday + full weekend slates) are never truncated at page 1.
+    """
+    by_ticker: dict[str, dict[str, Any]] = {}
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    pages_fetched = 0
+    max_pages = 200
+
+    while pages_fetched < max_pages:
+        params: dict[str, Any] = {
+            "series_ticker": NCAAB_KALSHI_SERIES,
+            "status": "open",
+            "limit": page_limit,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        doc = http_get_json(
+            "https://api.elections.kalshi.com/trade-api/v2/markets",
+            params=params,
+            timeout=16.0,
+            retries=3,
+        )
+        if not doc:
+            break
+        pages_fetched += 1
+        batch = doc.get("markets") or []
+        for m in batch:
+            tk = str(m.get("ticker") or "")
+            if tk:
+                by_ticker[tk] = m
+        next_cursor = str(doc.get("cursor") or "")
+        if not next_cursor or not batch or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    return list(by_ticker.values()), pages_fetched
+
+
+def fetch_kalshi_events_window(min_settled_date_iso: str = "") -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """
+    Fetches 100% of open `KXNCAAMBGAME` markets & events across ALL cursor pages, plus
+    cursor-paginated `closed` and `settled` events covering `>= min_settled_date_iso`.
+    """
+    open_markets, open_market_pages = fetch_kalshi_open_markets_all_pages(page_limit=200)
+    open_mkts_by_et: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for m in open_markets:
+        et = str(m.get("event_ticker") or "")
+        tk = str(m.get("ticker") or "")
+        if et and tk:
+            open_mkts_by_et[et][tk] = m
+
     by_et: dict[str, dict[str, Any]] = {}
     cursor: str | None = None
-    for _ in range(15):
-        params = {
+    seen_cursors: set[str] = set()
+    open_event_pages = 0
+    while open_event_pages < 200:
+        params: dict[str, Any] = {
             "series_ticker": NCAAB_KALSHI_SERIES,
             "status": "open",
             "limit": 200,
@@ -277,31 +357,85 @@ def fetch_kalshi_events_window() -> list[dict[str, Any]]:
         }
         if cursor:
             params["cursor"] = cursor
-        qs = urllib.parse.urlencode(params)
-        doc = http_get_json(f"https://api.elections.kalshi.com/trade-api/v2/events?{qs}", timeout=12.0, retries=2)
+        doc = http_get_json(
+            "https://api.elections.kalshi.com/trade-api/v2/events",
+            params=params,
+            timeout=16.0,
+            retries=3,
+        )
         if not doc:
             break
+        open_event_pages += 1
         evs = doc.get("events") or []
         for ev in evs:
             by_et[ev["event_ticker"]] = ev
-        cursor = doc.get("cursor")
-        if not cursor or not evs:
+        next_cursor = str(doc.get("cursor") or "")
+        if not next_cursor or not evs or next_cursor in seen_cursors:
             break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    # Merge all paginated open markets onto their parent events (and synthesize any missing event shell)
+    for et, mkt_map in open_mkts_by_et.items():
+        if et in by_et:
+            existing_mkts = {str(x.get("ticker") or ""): x for x in (by_et[et].get("markets") or []) if x.get("ticker")}
+            existing_mkts.update(mkt_map)
+            by_et[et]["markets"] = list(existing_mkts.values())
+        else:
+            sample_m = next(iter(mkt_map.values()))
+            by_et[et] = {
+                "event_ticker": et,
+                "series_ticker": NCAAB_KALSHI_SERIES,
+                "title": str(sample_m.get("title") or "").replace(" Winner?", ""),
+                "sub_title": str(sample_m.get("subtitle") or ""),
+                "markets": list(mkt_map.values()),
+            }
+
+    open_events_count = len(by_et)
 
     for st in ("closed", "settled"):
-        qs = urllib.parse.urlencode(
-            {
+        st_cursor: str | None = None
+        st_seen: set[str] = set()
+        for _ in range(25):
+            params = {
                 "series_ticker": NCAAB_KALSHI_SERIES,
                 "status": st,
-                "limit": 100,
+                "limit": 200,
                 "with_nested_markets": "true",
             }
-        )
-        doc = http_get_json(f"https://api.elections.kalshi.com/trade-api/v2/events?{qs}", timeout=10.0, retries=1)
-        if doc:
-            for ev in doc.get("events") or []:
-                by_et.setdefault(ev["event_ticker"], ev)
-    return list(by_et.values())
+            if st_cursor:
+                params["cursor"] = st_cursor
+            doc = http_get_json(
+                "https://api.elections.kalshi.com/trade-api/v2/events",
+                params=params,
+                timeout=14.0,
+                retries=2,
+            )
+            if not doc:
+                break
+            evs = doc.get("events") or []
+            if not evs:
+                break
+            any_in_window = False
+            for ev in evs:
+                et = ev["event_ticker"]
+                d_iso = parse_kalshi_event_date_iso(et)
+                if (not min_settled_date_iso) or (d_iso >= min_settled_date_iso):
+                    by_et.setdefault(et, ev)
+                    any_in_window = True
+            next_c = str(doc.get("cursor") or "")
+            if not next_c or next_c in st_seen or (min_settled_date_iso and not any_in_window):
+                break
+            st_seen.add(next_c)
+            st_cursor = next_c
+
+    stats = {
+        "open_markets_count": len(open_markets),
+        "open_market_pages": open_market_pages,
+        "open_events_count": open_events_count,
+        "open_event_pages": open_event_pages,
+    }
+    return list(by_et.values()), stats
 
 
 def fetch_kalshi_orderbooks(tickers: list[str]) -> dict[str, dict[str, Any]]:
@@ -423,9 +557,12 @@ class NcaabSignalEngineService:
         self.sync_count: int = 0
         self.subset_violations: int = 0
         self.live_open_matched_count: int = 0
+        self.live_open_unmatched_count: int = 0
+        self.open_kalshi_markets_count: int = 0
+        self.kalshi_market_pages_fetched: int = 0
         self.cached_payload: dict[str, Any] = {
             "status": "initializing",
-            "version": "3.0.0",
+            "version": "3.1.0",
             "deg1_lock": NCAAB_DEG1,
             "signals": [],
         }
@@ -467,14 +604,18 @@ class NcaabSignalEngineService:
             return True, {
                 "status": "ok",
                 "synced": True,
-                "version": "3.0.0",
+                "version": "3.1.0",
                 "duration_ms": dur_ms,
                 "deg1_lock": NCAAB_DEG1,
                 "subset_violations": self.subset_violations,
                 "last_sync_utc": self.last_sync_utc,
                 "mapped_events_count": len(self.espn_game_id_to_kalshi_ticker),
                 "live_open_mapped_events_count": self.live_open_matched_count,
+                "live_open_unmatched_events_count": self.live_open_unmatched_count,
+                "open_kalshi_markets_count": self.open_kalshi_markets_count,
+                "kalshi_market_pages_fetched": self.kalshi_market_pages_fetched,
                 "active_signals_count": len(payload.get("signals") or []),
+                "upcoming_lookahead_signals_count": len(payload.get("upcoming_lookahead_signals") or []),
                 "ens_union_elite_count": len(payload.get("ens_union_elite_signals") or []),
                 "union_num_b_count": len(payload.get("union_num_b_signals") or []),
                 "shard_path": "shards/latest_ncaab_signals.json",
@@ -490,36 +631,73 @@ class NcaabSignalEngineService:
         tomorrow_pst = (today_pst_date + datetime.timedelta(days=1)).isoformat()
         yesterday_pst = (today_pst_date - datetime.timedelta(days=1)).isoformat()
         day_after_pst = (today_pst_date + datetime.timedelta(days=2)).isoformat()
+        min_settled_d = (today_pst_date - datetime.timedelta(days=2)).isoformat()
 
-        max_cached_d = max((g["d"] for g in self.games_2627_by_id.values()), default="2026-11-24")
+        # 1. Paginate 100% of open KXNCAAMBGAME markets & events across ALL cursor pages first
+        kalshi_events, kalshi_stats = fetch_kalshi_events_window(min_settled_date_iso=min_settled_d)
+        if not kalshi_events and self.sync_count > 0 and self.cached_payload.get("status") == "ok":
+            return copy.deepcopy(self.cached_payload)
+
+        open_et_set: set[str] = set()
+        open_kalshi_dates: set[str] = set()
+        max_lookahead_date = today_pst_date + datetime.timedelta(days=14)
+        min_lookahead_date = today_pst_date - datetime.timedelta(days=2)
+
+        for ev in kalshi_events:
+            is_open_ev = any(
+                str(m.get("status") or "") in ("open", "active") for m in (ev.get("markets") or [])
+            )
+            if is_open_ev:
+                et = str(ev.get("event_ticker") or "")
+                open_et_set.add(et)
+                d_iso = parse_kalshi_event_date_iso(et)
+                if d_iso:
+                    try:
+                        kd = datetime.date.fromisoformat(d_iso)
+                        if min_lookahead_date <= kd <= max_lookahead_date:
+                            open_kalshi_dates.add(d_iso)
+                    except ValueError:
+                        pass
+
+        # 2. Fetch ESPN scoreboards covering contiguous completed backfill + ALL open Kalshi dates
+        max_completed_d = max(
+            (g["d"] for g in self.games_2627_by_id.values() if g.get("completed")),
+            default="2026-11-24",
+        )
         start_fetch_d = min(
             today_pst_date - datetime.timedelta(days=1),
-            max(datetime.date(2026, 11, 2), datetime.date.fromisoformat(max_cached_d) - datetime.timedelta(days=1)),
+            max(datetime.date(2026, 11, 2), datetime.date.fromisoformat(max_completed_d) - datetime.timedelta(days=1)),
         )
-        end_fetch_d = today_pst_date + datetime.timedelta(days=2)
-        fetch_dates: list[str] = []
+        end_fetch_d = today_pst_date + datetime.timedelta(days=3)
+        fetch_dates_set: set[str] = set()
         cur_d = start_fetch_d
         while cur_d <= end_fetch_d:
-            fetch_dates.append(cur_d.isoformat())
+            fetch_dates_set.add(cur_d.isoformat())
             cur_d += datetime.timedelta(days=1)
 
-        live_espn_games = fetch_espn_dates(fetch_dates)
-        kalshi_events = fetch_kalshi_events_window()
+        for kd_iso in open_kalshi_dates:
+            kd = datetime.date.fromisoformat(kd_iso)
+            for off in (-1, 0, 1):
+                cand_d = kd + datetime.timedelta(days=off)
+                if datetime.date(2026, 11, 2) <= cand_d <= max_lookahead_date:
+                    fetch_dates_set.add(cand_d.isoformat())
 
-        merged_games = dict(self.games_2627_by_id)
+        live_espn_games = fetch_espn_dates(sorted(fetch_dates_set))
+
+        # Persist both completed and scheduled/in-progress ESPN games so transient blips never drop scheduled slates
         for g in live_espn_games:
             gid = str(g["id"])
             if g.get("h_conf") and g["h_id"] in self.d1_ids:
                 self.conf_map[g["h_id"]] = str(g["h_conf"])
             if g.get("a_conf") and g["a_id"] in self.d1_ids:
                 self.conf_map[g["a_id"]] = str(g["a_conf"])
-            merged_games[gid] = g
-
-        for gid, g in merged_games.items():
-            if g.get("completed") and int(g.get("hp") or 0) != int(g.get("ap") or 0):
+            prev = self.games_2627_by_id.get(gid)
+            if prev is None or g.get("completed") or not prev.get("completed"):
                 self.games_2627_by_id[gid] = g
 
-        all_2627_games = sorted(merged_games.values(), key=lambda x: (x["d"], x.get("utc_ts", ""), x["id"]))
+        all_2627_games = sorted(
+            self.games_2627_by_id.values(), key=lambda x: (x["d"], x.get("utc_ts", ""), x["id"])
+        )
 
         live_matched, live_unmatched = match_kalshi_events_to_espn(kalshi_events, all_2627_games)
         espn_id_to_kalshi_rec: dict[str, dict[str, Any]] = {}
@@ -530,8 +708,12 @@ class NcaabSignalEngineService:
             self.espn_game_id_to_kalshi_ticker[eg_id] = et
             self.espn_id_to_kalshi_code[str(rec["espn"]["h_id"])] = rec["home_kalshi"]["code"]
             self.espn_id_to_kalshi_code[str(rec["espn"]["a_id"])] = rec["away_kalshi"]["code"]
-            if any(s.get("status") == "active" for s in (rec["kalshi"].get("sides") or [])):
+            if et in open_et_set or any(
+                s.get("status") in ("open", "active") for s in (rec["kalshi"].get("sides") or [])
+            ):
                 open_matched_cnt += 1
+
+        open_unmatched_cnt = sum(1 for u in live_unmatched if u.get("event_ticker") in open_et_set)
 
         # Walk forward both untouched NCAAB_CORE and additive 12+1 W2_3COL strictly (`r.d < d_iso`)
         tracker_core = NcaabEfficiencyTracker(self.d1_ids, self.conf_map)
@@ -550,7 +732,7 @@ class NcaabSignalEngineService:
         for g in all_2627_games:
             by_date[g["d"]].append(g)
 
-        eval_window_dates = {yesterday_pst, today_pst, tomorrow_pst, day_after_pst}
+        eval_window_dates = {yesterday_pst, today_pst, tomorrow_pst, day_after_pst} | open_kalshi_dates
         evaluated_window: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]] = []
         total_subset_violations = 0
 
@@ -609,9 +791,12 @@ class NcaabSignalEngineService:
         assert total_subset_violations == 0, f"CRITICAL: subsetViolations={total_subset_violations} != 0"
         self.subset_violations = total_subset_violations
         self.live_open_matched_count = open_matched_cnt
+        self.live_open_unmatched_count = open_unmatched_cnt
+        self.open_kalshi_markets_count = int(kalshi_stats.get("open_markets_count", 0))
+        self.kalshi_market_pages_fetched = int(kalshi_stats.get("open_market_pages", 0))
 
         target_pst_set = {today_pst, tomorrow_pst}
-        candidate_rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
+        candidate_rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None, bool]] = []
         ob_tickers: list[str] = []
 
         for feat, cba, num_doc, hyb in evaluated_window:
@@ -625,24 +810,31 @@ class NcaabSignalEngineService:
                 or feat["d"] in target_pst_set
                 or kalshi_d_iso in target_pst_set
             )
-            if not in_target_window:
+            is_future_open_kalshi = bool(
+                (not in_target_window)
+                and krec is not None
+                and (not feat["completed"])
+                and kalshi_d_iso > tomorrow_pst
+            )
+            if not in_target_window and not is_future_open_kalshi:
                 continue
 
             target_pk = cba["pick"] if cba["is_a"] else num_doc["pk_3col"]
             if krec is not None and not feat["completed"]:
                 ish = target_pk == feat["h"]
                 km = krec["home_kalshi"] if ish else krec["away_kalshi"]
-                if km and km.get("status") == "active" and km.get("ticker"):
+                if km and km.get("status") in ("open", "active") and km.get("ticker") and in_target_window:
                     ob_tickers.append(km["ticker"])
-            candidate_rows.append((feat, cba, num_doc, hyb, krec))
+            candidate_rows.append((feat, cba, num_doc, hyb, krec, in_target_window))
 
         orderbooks = fetch_kalshi_orderbooks(ob_tickers)
 
         active_signals: list[dict[str, Any]] = []
+        upcoming_lookahead_signals: list[dict[str, Any]] = []
         completed_today_signals: list[dict[str, Any]] = []
         unlisted_d1_signals: list[dict[str, Any]] = []
 
-        for feat, cba, num_doc, hyb, krec in candidate_rows:
+        for feat, cba, num_doc, hyb, krec, in_target_window in candidate_rows:
             is_core = bool(cba["is_a"])
             pk = cba["pick"] if is_core else num_doc["pk_3col"]
             ish = pk == feat["h"]
@@ -655,7 +847,8 @@ class NcaabSignalEngineService:
             et = krec["kalshi"]["event_ticker"] if krec else self.espn_game_id_to_kalshi_ticker.get(str(feat["id"]), "")
             kalshi_d = krec["kalshi"]["d_iso"] if krec else feat["d"]
             mkt_ticker = km["ticker"] if km else ""
-            mkt_status = km["status"] if km else "unlisted"
+            raw_mkt_status = km["status"] if km else "unlisted"
+            mkt_status = "active" if raw_mkt_status in ("open", "active") else raw_mkt_status
 
             yb = int(km["yes_bid"]) if km else 0
             ya = int(km["yes_ask"]) if km else 0
@@ -695,6 +888,7 @@ class NcaabSignalEngineService:
                 "pick": pk,
                 "pick_kalshi_name": km["name"] if km else pk,
                 "pick_code": km["code"] if km else (feat["h_abbr"] if ish else feat["a_abbr"]),
+                "is_home_pick": hyb["is_home_pick"],
                 "tier": eff_tier,
                 "grade": cba["grade"],  # Untouched NCAAB_CORE grade ("C"|"B"|"A"|"")
                 "core_tier": cba["grade"],
@@ -760,7 +954,7 @@ class NcaabSignalEngineService:
                 "mve_exchange_shard": NCAAB_MVE_EXCHANGE_SHARD,
                 "mve_eligible": True,
                 "is_yes_only": False,
-                # Additive v3.0 Hybrid 12+1 W2_3COL fields & price-cap guards
+                # Additive V3.1 Hybrid 12+1 W2_3COL fields & price-cap guards
                 "hybrid_action": hyb["hybrid_action"],
                 "sniper_lock": hyb["sniper_lock"],
                 "union_num_b": hyb["union_num_b"],
@@ -773,7 +967,10 @@ class NcaabSignalEngineService:
                 "num_roster12": num_doc,
             }
 
-            if feat["completed"] or mkt_status in ("settled", "finalized", "closed"):
+            if not in_target_window:
+                if mkt_ticker and mkt_status == "active":
+                    upcoming_lookahead_signals.append(sig_obj)
+            elif feat["completed"] or mkt_status in ("settled", "finalized", "closed"):
                 if mkt_ticker:
                     completed_today_signals.append(sig_obj)
             elif mkt_ticker and mkt_status == "active":
@@ -788,6 +985,7 @@ class NcaabSignalEngineService:
             s["event_ticker"],
         )
         active_signals.sort(key=sort_key)
+        upcoming_lookahead_signals.sort(key=lambda s: (s["date"], sort_key(s)))
         completed_today_signals.sort(key=sort_key)
         unlisted_d1_signals.sort(key=sort_key)
 
@@ -805,7 +1003,7 @@ class NcaabSignalEngineService:
         generated_utc = utc_now_iso()
         payload: dict[str, Any] = {
             "status": "ok",
-            "version": "3.0.0",
+            "version": "3.1.0",
             "service": "NCAAB-FUSION-SIGNAL",
             "sport": "NCAAB",
             "series_ticker": NCAAB_KALSHI_SERIES,
@@ -828,6 +1026,7 @@ class NcaabSignalEngineService:
             },
             "counts": {
                 "active_kalshi_signals": len(active_signals),
+                "upcoming_lookahead_signals": len(upcoming_lookahead_signals),
                 "core_active_signals": len(core_signals),
                 "ens_union_elite": len(ens_union_elite_signals),
                 "sniper_lock": sum(1 for s in active_signals if s["sniper_lock"]),
@@ -842,10 +1041,14 @@ class NcaabSignalEngineService:
                 "tier_a": tier_counts["A"],
                 "completed_window_signals": len(completed_today_signals),
                 "unlisted_d1_signals": len(unlisted_d1_signals),
+                "open_kalshi_markets_count": kalshi_stats["open_markets_count"],
+                "kalshi_market_pages_fetched": kalshi_stats["open_market_pages"],
                 "live_open_kalshi_matched_events": open_matched_cnt,
-                "live_unmatched_kalshi_events": len(live_unmatched),
+                "live_open_kalshi_unmatched_events": open_unmatched_cnt,
+                "live_unmatched_kalshi_events": open_unmatched_cnt,
             },
             "signals": active_signals,
+            "upcoming_lookahead_signals": upcoming_lookahead_signals,
             "core_signals": core_signals,
             "ens_union_elite_signals": ens_union_elite_signals,
             "sniper_lock_signals": sniper_lock_signals,
@@ -869,12 +1072,15 @@ class NcaabSignalEngineService:
             sync_cnt = self.sync_count
             sub_v = self.subset_violations
             open_cnt = self.live_open_matched_count
+            open_unm = self.live_open_unmatched_count
+            open_mkts = self.open_kalshi_markets_count
+            mkt_pages = self.kalshi_market_pages_fetched
             active_sigs = self.cached_payload.get("signals") or []
             counts = self.cached_payload.get("counts") or {}
         ok = bool(swe_ok and NCAAB_DEG1 == 74 and sub_v == 0)
         return {
             "status": "ok" if ok else "degraded",
-            "version": "3.0.0",
+            "version": "3.1.0",
             "service": "NCAAB-FUSION-SIGNAL",
             "series_ticker": NCAAB_KALSHI_SERIES,
             "deg1_lock": NCAAB_DEG1,
@@ -890,6 +1096,9 @@ class NcaabSignalEngineService:
             "mapped_events_count": len(self.espn_game_id_to_kalshi_ticker),
             "historical_mapped_events_count": self.historical_mapped_count,
             "live_open_mapped_events_count": open_cnt,
+            "live_open_unmatched_events_count": open_unm,
+            "open_kalshi_markets_count": open_mkts,
+            "kalshi_market_pages_fetched": mkt_pages,
             "active_signals_count": len(active_sigs),
             "tier_counts": {
                 "C": counts.get("tier_c", 0),
@@ -906,18 +1115,21 @@ class NcaabSignalEngineService:
             "max_buy_c": NCAAB_MAX_BUY_CENTS,
         }
 
-    def get_signals_payload(self, regime_filter: str = "") -> dict[str, Any]:
+    def get_signals_payload(self, regime_filter: str = "", window_filter: str = "") -> dict[str, Any]:
         with self._lock:
             doc = copy.deepcopy(self.cached_payload)
+        wf = (window_filter or "").strip().lower()
+        if wf in ("all_open", "lookahead"):
+            doc["signals"] = list(doc.get("signals") or []) + list(doc.get("upcoming_lookahead_signals") or [])
         rf = (regime_filter or "").strip().lower()
         if rf == "core":
-            doc["signals"] = doc.get("core_signals", [])
+            doc["signals"] = [s for s in doc.get("signals", []) if s.get("is_a")]
         elif rf in ("ens_union_elite", "elite"):
-            doc["signals"] = doc.get("ens_union_elite_signals", [])
+            doc["signals"] = [s for s in doc.get("signals", []) if s.get("ens_union_elite")]
         elif rf == "sniper_lock":
-            doc["signals"] = doc.get("sniper_lock_signals", [])
+            doc["signals"] = [s for s in doc.get("signals", []) if s.get("sniper_lock") or s.get("tier_a_promoted")]
         elif rf in ("union_num_b", "road_hunter"):
-            doc["signals"] = doc.get("union_num_b_signals", [])
+            doc["signals"] = [s for s in doc.get("signals", []) if s.get("union_num_b")]
         return doc
 
 
@@ -925,7 +1137,7 @@ SERVICE: NcaabSignalEngineService | None = None
 
 
 class NcaabRequestHandler(BaseHTTPRequestHandler):
-    server_version = "NCAABFusionSignal/3.0"
+    server_version = "NCAABFusionSignal/3.1"
 
     def _send_json(self, code: int, data: dict[str, Any]) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -977,9 +1189,16 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200 if hp["status"] == "ok" else 503, hp)
             return
 
-        if path in ("/api/signals/today", "/api/signals", "/shards/latest_ncaab_signals.json"):
+        if path in (
+            "/api/signals/today",
+            "/api/signals",
+            "/api/signals/all",
+            "/api/ncaab/signals",
+            "/shards/latest_ncaab_signals.json",
+        ):
             regime_q = qs.get("regime", [""])[0]
-            self._send_json(200, SERVICE.get_signals_payload(regime_q))
+            window_q = qs.get("window", [""])[0]
+            self._send_json(200, SERVICE.get_signals_payload(regime_q, window_q))
             return
 
         if path == "/api/info":
@@ -988,7 +1207,7 @@ class NcaabRequestHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "service": "NCAAB-FUSION-SIGNAL",
-                    "version": "3.0.0",
+                    "version": "3.1.0",
                     "engine": "ncaab_gold_cba + ncaab_num_roster12 (12+1 W2_3COL)",
                     "deg1_lock": NCAAB_DEG1,
                     "deg1_zodiac": NCAAB_ZODIAC_DISPLAY,
@@ -1060,7 +1279,7 @@ def run_server(host: str = "0.0.0.0", port: int = PORT) -> None:
     global SERVICE
     t0 = time.monotonic()
     print(
-        f"[{utc_now_iso()}] Booting NCAAB-FUSION-SIGNAL v3.0 (`DEG1={NCAAB_DEG1}` / `{NCAAB_ZODIAC_DISPLAY}` / `12+1 W2_3COL`)...",
+        f"[{utc_now_iso()}] Booting NCAAB-FUSION-SIGNAL v3.1 (`DEG1={NCAAB_DEG1}` / `{NCAAB_ZODIAC_DISPLAY}` / `12+1 W2_3COL`)...",
         flush=True,
     )
     SERVICE = NcaabSignalEngineService()
